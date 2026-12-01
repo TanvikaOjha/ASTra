@@ -20,12 +20,17 @@ from core.languages import (
     LanguageSpec,
     extract_definitions,
     get_spec_for_path,
+    make_node_id,
     module_name_for,
     parse_source,
 )
 from core.models import Chunk, ChunkKind, hash_text, make_chunk_id
 
 logger = logging.getLogger(__name__)
+
+
+#: Bump whenever chunk boundaries/text/headers change, so stored vectors are rebuilt.
+CHUNKER_VERSION = 1
 
 
 class IngestError(Exception):
@@ -133,7 +138,6 @@ def resolve_source(source: str, settings: Optional[Settings] = None) -> Resolved
 
 
 # File discovery
-
 
 @dataclass(frozen=True)
 class SourceFile:
@@ -265,7 +269,7 @@ class _Piece:
     text: str
 
 
-def _decode(data: bytes) -> tuple[str, bool]:
+def decode_source(data: bytes) -> tuple[str, bool]:
     """Decode to normalised text. Returns ``(text, had_undecodable_bytes)``."""
     try:
         text, lossy = data.decode("utf-8"), False
@@ -315,7 +319,9 @@ class CodeChunker:
         self._cfg = settings or get_settings()
         self._splitters: dict[tuple[str, int, int], RecursiveCharacterTextSplitter] = {}
 
+    # ------------------------------------------------------------------ #
     # Public API
+    # ------------------------------------------------------------------ #
 
     def chunk_file(self, source_file: SourceFile) -> ChunkedFile:
         """Read ``source_file`` from disk and chunk it. Raises ``OSError`` on read failure."""
@@ -327,7 +333,7 @@ class CodeChunker:
         if spec is None:
             raise IngestError(f"Unsupported or skipped file type: {rel_path}")
 
-        text, lossy = _decode(data)
+        text, lossy = decode_source(data)
         lines = text.split("\n")
         if lines and lines[-1] == "":
             lines.pop()
@@ -359,7 +365,7 @@ class CodeChunker:
 
     def _build_chunks(self, spec: LanguageSpec, rel_path: str, lines: list[str], defs: list[Definition]) -> list[Chunk]:
         module = module_name_for(spec, rel_path)
-        node_ids = {id(d): f"{module}.{d.qualified_name}" for d in defs}
+        node_ids = {id(d): make_node_id(module, d.qualified_name) for d in defs}
         chunks: list[Chunk] = []
 
         # 1. module-level chunk: everything outside definitions
