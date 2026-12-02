@@ -1,3 +1,54 @@
+"""Source acquisition, file discovery, hashing, and AST-aware chunking.
+
+Pipeline
+--------
+``resolve_source`` (git URL or local dir) -> ``discover_files`` (walk, filter,
+log skips) -> ``CodeChunker.chunk_file`` (tree-sitter chunks per file).
+
+Chunk model (all line numbers 1-based, inclusive)
+-------------------------------------------------
+* **function / method chunk** - verbatim source lines of the definition
+  (including decorators / ``export`` / ``const`` wrappers). Nested functions
+  are therefore present twice: inside their parent's text and as their own
+  chunk.
+* **class chunk** - *not* a verbatim copy of the class. It holds the class's
+  own lines (signature, docstring, class-level attributes) with the lines of
+  member definitions replaced by an ``... [lines a-b omitted] ...`` marker,
+  followed by a ``members:`` list of member signatures. Class-level
+  attributes are included on purpose (a spec-extending choice) so they are
+  not invisible to retrieval. The text is a summary, not verbatim source
+  (``kind == "class"`` tells consumers so); its line range covers the lines
+  it actually shows (header .. last attribute), not the members. Only if the
+  member list overflows into its own part does that part span the whole class.
+* **module chunk** - top-level lines not inside any definition (imports,
+  constants, top-level statements), with omission markers where definitions
+  were. Its ``node_id`` is the repo-relative file path, which is also the
+  ``File`` node id in the code graph. Its line range spans first to last
+  included line and can therefore contain definitions that have their own
+  chunks.
+* **oversize fallback** - when a chunk (header included) would exceed
+  ``max_chunk_tokens`` it is split into parts that share the ``node_id``
+  (``part``/``num_parts`` set). Whole lines of several small runs are packed
+  together first; a single run that is still too large is split with
+  ``RecursiveCharacterTextSplitter.from_language``. Part line ranges are
+  computed by locating each piece in the source text.
+
+Honest limitations
+------------------
+* Token counts are a chars-per-token heuristic, not a real tokenizer.
+* Piece offsets of the fallback splitter are found with ``str.find`` from the
+  previous piece onward; a piece that is textually identical to an earlier
+  region could be mapped to that region (rare; logged when a piece is not
+  found at all).
+* A chunk is whole lines. If two definitions share a line, that line appears
+  in both chunks.
+* Files are decoded as UTF-8 with ``errors="replace"``; CRLF/CR are
+  normalised to LF, and a leading BOM is dropped. The ``sha256`` is over the
+  original bytes.
+* Tree-sitter is error tolerant, so syntactically broken files still produce
+  chunks (flagged with ``has_syntax_errors``); their boundaries may be off.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -37,7 +88,9 @@ class IngestError(Exception):
     """Raised when a source cannot be resolved, cloned, or read."""
 
 
+# --------------------------------------------------------------------------- #
 # Hashing
+# --------------------------------------------------------------------------- #
 
 _HASH_BLOCK_BYTES = 1 << 20
 
@@ -56,12 +109,19 @@ def hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# --------------------------------------------------------------------------- #
 # Source resolution (git URL or local directory)
+# --------------------------------------------------------------------------- #
 
 # https/http/git/ssh/file URLs and scp-like ``user@host:path``. Anything that
 # starts with ``-`` or contains whitespace cannot match (no option injection).
 _REMOTE_URL_RE = re.compile(r"^(?:(?:https?|git|ssh|file)://\S+|[\w.\-]+@[\w.\-]+:\S+)$")
 _SAFE_NAME_RE = re.compile(r"[^\w.\-]+")
+
+
+def is_remote_source(source: str) -> bool:
+    """True if ``source`` looks like a git URL (as opposed to a local path)."""
+    return bool(_REMOTE_URL_RE.match(source.strip()))
 
 
 @dataclass(frozen=True)
@@ -137,7 +197,10 @@ def resolve_source(source: str, settings: Optional[Settings] = None) -> Resolved
     return ResolvedSource(root=root, name=root.name, is_remote=False, commit=_head_commit(root))
 
 
+# --------------------------------------------------------------------------- #
 # File discovery
+# --------------------------------------------------------------------------- #
+
 
 @dataclass(frozen=True)
 class SourceFile:
@@ -235,7 +298,9 @@ def _skip_reason(path: Path, cfg: Settings) -> Optional[str]:
     return None
 
 
+# --------------------------------------------------------------------------- #
 # Chunking
+# --------------------------------------------------------------------------- #
 
 
 @dataclass
@@ -361,7 +426,9 @@ class CodeChunker:
         result.chunks = self._build_chunks(spec, rel_path, lines, defs)
         return result
 
+    # ------------------------------------------------------------------ #
     # Chunk assembly
+    # ------------------------------------------------------------------ #
 
     def _build_chunks(self, spec: LanguageSpec, rel_path: str, lines: list[str], defs: list[Definition]) -> list[Chunk]:
         module = module_name_for(spec, rel_path)
@@ -489,7 +556,9 @@ class CodeChunker:
             )
         return chunks
 
+    # ------------------------------------------------------------------ #
     # Packing and oversize fallback
+    # ------------------------------------------------------------------ #
 
     def _pack(self, runs: list[_Run], spec: LanguageSpec, budget: int) -> list[_Piece]:
         """Group runs into pieces that fit ``budget``; split any single oversize run."""
@@ -560,7 +629,9 @@ class CodeChunker:
         return pieces
 
 
+# --------------------------------------------------------------------------- #
 # Convenience iterator
+# --------------------------------------------------------------------------- #
 
 
 def iter_chunked_files(files: Iterable[SourceFile], chunker: Optional[CodeChunker] = None) -> Iterator[ChunkedFile]:
@@ -573,7 +644,9 @@ def iter_chunked_files(files: Iterable[SourceFile], chunker: Optional[CodeChunke
             logger.warning("Skipping unreadable file %s: %s", source_file.rel_path, exc)
 
 
+# --------------------------------------------------------------------------- #
 # CLI: ``python -m core.ingestor PATH [--show N]``
+# --------------------------------------------------------------------------- #
 
 
 def _main() -> None:

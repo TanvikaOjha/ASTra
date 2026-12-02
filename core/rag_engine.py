@@ -1,3 +1,51 @@
+"""The query pipeline: route -> retrieve -> (rerank) -> graph -> prompt -> LLM -> validate.
+
+Per question
+------------
+1. **Route** (``QueryRouter``): ``macro`` -> answer from the repo map;
+   ``micro`` -> retrieval. The chosen route and the evidence are returned.
+2. **Retrieve** (micro): hybrid search (dense + BM25 fused with RRF). With
+   the reranker on, ``rerank_candidates`` (~20) fused candidates are re-scored
+   by FlashRank and cut to ``top_k``; otherwise the top ``top_k`` fused
+   candidates are used directly.
+3. **Graph expansion** (micro): ``neighborhood`` of the *retrieved chunks'
+   node ids* (1 or 2 hops), capped; unresolved edges stay labelled.
+4. **Prompt** (``ContextBuilder``): token budgeting, numbered sources,
+   dropped-context report.
+5. **LLM** (Ollama, streamed).
+6. **Validate**: ``[n]`` markers are checked against the numbered sources;
+   citations are built from metadata only (never from model text).
+
+Failure behaviour
+-----------------
+* No index / indexing in progress -> ``IndexNotReadyError`` / ``IndexBusyError``
+  (from the indexer). Embedding or LLM backend down -> ``EmbeddingError`` /
+  ``LLMError`` with an actionable message.
+* A reranker that cannot load (no flashrank, bad model name, no network for
+  the first download) is **not fatal**: the request continues with the fused
+  order and the response carries a warning. The failure is remembered for the
+  process lifetime; restart to retry.
+* ``stream()`` converts errors into an ``error`` event (HTTP headers are
+  already sent by then); ``answer()`` raises.
+
+Token-estimate check
+--------------------
+Ollama reports ``prompt_eval_count``. If it exceeds our estimate, the
+estimate under-counted (a warning is attached and the stats record it). If it
+is close to ``num_ctx`` the prompt was probably truncated. Caveat: Ollama's
+prompt cache can make the reported number *lower* than the true prompt size,
+so a low number proves nothing; only "actual > estimate" is conclusive.
+
+Honest limitations
+------------------
+* The reranker models were trained on natural-language passages, not code;
+  whether they help is an empirical question (``eval/``), which is why it is a
+  toggle.
+* The LLM can ignore the prompt, cite a valid number for a wrong claim, or
+  misread a path. Validation catches *invalid references*, not wrong reasoning.
+* Everything runs on one machine: expect tens of seconds per answer on CPU.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -44,7 +92,9 @@ _ROUTER_MAX_TOKENS = 4
 _TRUNCATION_MARGIN = 8
 
 
+# --------------------------------------------------------------------------- #
 # Errors
+# --------------------------------------------------------------------------- #
 
 
 class EngineError(Exception):
@@ -59,7 +109,9 @@ class RerankUnavailable(EngineError):
     """The reranker cannot be used (not installed, bad model name, model not loadable)."""
 
 
+# --------------------------------------------------------------------------- #
 # LLM backend
+# --------------------------------------------------------------------------- #
 
 
 @dataclass
@@ -99,8 +151,17 @@ class OllamaLLM:
 
     @property
     def client(self) -> Any:
-        """The underlying Ollama client (shared with health checks)."""
+        """The underlying Ollama client."""
         return self._client
+
+    @property
+    def health_client(self) -> Any:
+        """A client with a short timeout for ``/health`` (a hung Ollama must not hang the check)."""
+        if getattr(self, "_health_client", None) is None:
+            import ollama
+
+            self._health_client = ollama.Client(host=self._cfg.ollama_base_url, timeout=self._cfg.health_timeout_s)
+        return self._health_client
 
     def _options(self, max_tokens: int, temperature: Optional[float] = None) -> dict[str, Any]:
         return {
@@ -170,7 +231,9 @@ class EchoLLM:
         return "micro"
 
 
+# --------------------------------------------------------------------------- #
 # Reranker
+# --------------------------------------------------------------------------- #
 
 
 class Reranker(Protocol):
@@ -269,7 +332,9 @@ class FlashRankReranker:
         return [candidates[int(r["id"])].model_copy(update={"rerank_score": float(r["score"])}) for r in ordered]
 
 
+# --------------------------------------------------------------------------- #
 # Results and events
+# --------------------------------------------------------------------------- #
 
 
 @dataclass
@@ -330,7 +395,9 @@ class _Prepared:
     started: float
 
 
+# --------------------------------------------------------------------------- #
 # Engine
+# --------------------------------------------------------------------------- #
 
 
 class RAGEngine:
@@ -543,7 +610,7 @@ class RAGEngine:
         """Ollama reachability, model availability, index status, reranker status (never raises)."""
         details: dict[str, str] = {}
         reachable = llm_ok = embed_ok = False
-        client = getattr(self._llm, "client", None)
+        client = getattr(self._llm, "health_client", None) or getattr(self._llm, "client", None)
         if client is not None:
             try:
                 installed = list_ollama_models(client)
@@ -580,7 +647,9 @@ class RAGEngine:
             return False
 
 
+# --------------------------------------------------------------------------- #
 # CLI: ``python -m core.rag_engine "question"``
+# --------------------------------------------------------------------------- #
 
 
 def _main() -> None:

@@ -1,3 +1,17 @@
+"""Shared pydantic data models: chunks, graph, retrieval results, API schemas.
+
+Conventions
+-----------
+* Line numbers are **1-based and inclusive** everywhere (``start_line`` to
+  ``end_line``), matching what editors and ``git blame`` show.
+* ``node_id`` is a qualified name such as ``pkg.module.Class.method``. The
+  ingestor produces these; this module only defines the placeholder prefixes
+  and does not interpret ids beyond that.
+* Placeholder graph nodes (``unresolved::foo``, ``external::requests``)
+  exist only so that an unresolved edge has a target. They are never
+  guessed to be a real definition.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -9,7 +23,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config import get_settings
 
+# --------------------------------------------------------------------------- #
 # Constants
+# --------------------------------------------------------------------------- #
 
 #: Prefix for placeholder nodes created for names that could not be resolved.
 UNRESOLVED_PREFIX = "unresolved::"
@@ -39,7 +55,9 @@ def make_chunk_id(file_path: str, node_id: str, part: int, content_hash: str) ->
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:24]  # noqa: S324 - id, not security
 
 
+# --------------------------------------------------------------------------- #
 # Enums
+# --------------------------------------------------------------------------- #
 
 
 class ChunkKind(str, Enum):
@@ -101,7 +119,9 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
+# --------------------------------------------------------------------------- #
 # Chunks
+# --------------------------------------------------------------------------- #
 
 
 class Chunk(BaseModel):
@@ -166,7 +186,9 @@ class ScoredChunk(BaseModel):
     rerank_score: Optional[float] = None
 
 
+# --------------------------------------------------------------------------- #
 # Code graph
+# --------------------------------------------------------------------------- #
 
 
 class GraphNode(BaseModel):
@@ -228,7 +250,10 @@ class GraphPath(BaseModel):
         return "".join(parts)
 
 
+# --------------------------------------------------------------------------- #
 # Query response
+# --------------------------------------------------------------------------- #
+
 
 class Citation(BaseModel):
     """A citation built from chunk metadata, never from model-generated text."""
@@ -272,7 +297,9 @@ class QueryResponse(BaseModel):
     usage: dict[str, int] = Field(default_factory=dict)
 
 
+# --------------------------------------------------------------------------- #
 # API request / job schemas
+# --------------------------------------------------------------------------- #
 
 
 class IndexRequest(BaseModel):
@@ -310,12 +337,15 @@ class IndexStatus(BaseModel):
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
     counts: IndexCounts = Field(default_factory=IndexCounts)
     error: Optional[str] = None
+    warnings: list[str] = Field(default_factory=list)
+    #: Extra facts about a finished run (full_rebuild, rebuild_reason, chunks_embedded, ...).
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class QueryRequest(BaseModel):
     """Body of ``POST /query`` and ``POST /query/stream``."""
 
-    question: str = Field(min_length=1)
+    question: str = Field(min_length=1, max_length=20000)
     top_k: int = Field(default_factory=lambda: get_settings().top_k, ge=1, le=20)
     hops: int = Field(default_factory=lambda: get_settings().default_hops, ge=1, le=2)
     use_reranker: bool = Field(default_factory=lambda: get_settings().use_reranker)
@@ -330,3 +360,5 @@ class HealthResponse(BaseModel):
     index_ready: bool
     reranker_available: bool = False
     details: dict[str, str] = Field(default_factory=dict)
+    #: Summary of the current index (files, chunks, nodes, edges, state, ...).
+    index_stats: dict[str, Any] = Field(default_factory=dict)

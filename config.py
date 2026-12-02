@@ -1,3 +1,22 @@
+"""Central configuration for the Repo Analyzer (Code Graph-RAG).
+
+Every tunable value lives here so that no module needs magic constants.
+Values can be overridden with environment variables prefixed ``RAG_`` (for
+example ``RAG_LLM_MODEL=qwen2.5-coder:3b``) or via a local ``.env`` file.
+
+Honest notes
+------------
+* ``embed_dim`` is a *declared* expectation (768 for ``nomic-embed-text``).
+  The indexer must still check the real vector length returned by Ollama on
+  the first embedding call and fail loudly on a mismatch.
+* ``chars_per_token`` is a deliberately conservative heuristic, not a real
+  tokenizer. It over-estimates token counts so prompts stay inside the
+  context window; it does not match Qwen's tokenizer exactly.
+* ``reranker_model`` must be a key of ``flashrank.Config.model_file_map``.
+  ``scripts/setup_models.sh`` and ``/health`` validate it; the default was
+  checked against flashrank 0.2.10.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -21,7 +40,9 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # ------------------------------------------------------------------ #
     # Models (Ollama)
+    # ------------------------------------------------------------------ #
     ollama_base_url: str = "http://localhost:11434"
     llm_model: str = "qwen2.5-coder:7b"
     embed_model: str = "nomic-embed-text"
@@ -40,7 +61,9 @@ class Settings(BaseSettings):
     #: How long Ollama keeps the model loaded after a request (avoids reload latency on CPU).
     ollama_keep_alive: str = "30m"
 
+    # ------------------------------------------------------------------ #
     # Storage paths
+    # ------------------------------------------------------------------ #
     qdrant_path: Path = Path("./qdrant_local")
     qdrant_collection: str = "code_chunks"
     index_store_path: Path = Path("./index_store")
@@ -48,7 +71,9 @@ class Settings(BaseSettings):
     #: Where remote repositories are cloned.
     repos_dir: Path = Path("./repos")
 
+    # ------------------------------------------------------------------ #
     # Ingestion limits
+    # ------------------------------------------------------------------ #
     max_file_bytes: int = Field(default=512_000, gt=0)
     max_source_files: int = Field(default=2000, gt=0)
     #: Chunks above this (estimated) token count are split by the fallback splitter.
@@ -79,8 +104,9 @@ class Settings(BaseSettings):
     #: ``--depth`` used when cloning a remote repository (shallow clone).
     git_clone_depth: int = Field(default=1, ge=1)
 
+    # ------------------------------------------------------------------ #
     # Token estimation and context budget
-
+    # ------------------------------------------------------------------ #
     chars_per_token: float = Field(default=3.2, gt=0)
     generation_reserve_tokens: int = Field(default=1200, gt=0)
     system_prompt_reserve_tokens: int = Field(default=500, gt=0)
@@ -96,8 +122,9 @@ class Settings(BaseSettings):
     #: Characters of a chunk kept as the preview in the citation panel.
     citation_snippet_max_chars: int = Field(default=600, gt=0)
 
+    # ------------------------------------------------------------------ #
     # Retrieval
-
+    # ------------------------------------------------------------------ #
     top_k: int = Field(default=5, ge=1, le=20)
     dense_top_n: int = Field(default=30, ge=1)
     bm25_top_n: int = Field(default=30, ge=1)
@@ -110,8 +137,9 @@ class Settings(BaseSettings):
     #: Max tokens FlashRank feeds the cross-encoder per passage (longer passages are truncated).
     reranker_max_length: int = Field(default=512, ge=32)
 
+    # ------------------------------------------------------------------ #
     # Graph expansion
-
+    # ------------------------------------------------------------------ #
     default_hops: int = Field(default=1, ge=1, le=2)
     graph_max_nodes: int = Field(default=40, ge=1)
     pagerank_damping: float = Field(default=0.85, gt=0.0, lt=1.0)
@@ -126,8 +154,9 @@ class Settings(BaseSettings):
     #: How many ``from x import y`` re-export hops are followed when resolving a name.
     graph_reexport_depth: int = Field(default=4, ge=0)
 
+    # ------------------------------------------------------------------ #
     # Repo map / router
-
+    # ------------------------------------------------------------------ #
     repo_map_tree_depth: int = Field(default=3, ge=1)
     readme_excerpt_chars: int = Field(default=1500, ge=0)
     repo_map_top_k_nodes: int = Field(default=15, ge=1)
@@ -146,8 +175,9 @@ class Settings(BaseSettings):
     #: Use the LLM to classify ambiguous queries (heuristics always run first).
     use_llm_router_fallback: bool = False
 
+    # ------------------------------------------------------------------ #
     # API / UI
-
+    # ------------------------------------------------------------------ #
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
     #: Qdrant local mode locks its folder, so exactly one worker is allowed.
@@ -155,15 +185,28 @@ class Settings(BaseSettings):
     api_base_url: str = "http://127.0.0.1:8000"
     api_request_timeout_s: float = Field(default=600.0, gt=0)
     job_poll_interval_s: float = Field(default=1.0, gt=0)
+    #: Finished indexing jobs remembered for ``GET /index/{job_id}``.
+    job_history_limit: int = Field(default=20, ge=1)
+    #: Seconds of silence on ``/query/stream`` before an SSE keep-alive comment is sent
+    #: (the first token can take minutes while Ollama processes the prompt on CPU).
+    sse_keepalive_s: float = Field(default=10.0, gt=0)
+    #: Timeout for the Ollama calls made by ``/health`` (kept short so health never hangs).
+    health_timeout_s: float = Field(default=3.0, gt=0)
+    #: Load the LLM into memory at start-up (costs RAM/CPU immediately, saves first-query latency).
+    warmup_on_start: bool = False
+    #: Run without Ollama: non-semantic hashing embeddings and an echo "LLM". For trying the
+    #: API/UI only; answers are placeholders and retrieval is lexical.
+    demo_mode: bool = False
 
+    # ------------------------------------------------------------------ #
     # Logging
-
+    # ------------------------------------------------------------------ #
     log_level: str = "INFO"
     log_format: str = "%(asctime)s %(levelname)-8s %(name)s: %(message)s"
 
-
+    # ------------------------------------------------------------------ #
     # Validators
-
+    # ------------------------------------------------------------------ #
     @field_validator("api_workers")
     @classmethod
     def _single_worker_only(cls, value: int) -> int:
@@ -195,8 +238,9 @@ class Settings(BaseSettings):
             raise ValueError("chunk_overlap_tokens must be smaller than max_chunk_tokens")
         return self
 
-
+    # ------------------------------------------------------------------ #
     # Derived values
+    # ------------------------------------------------------------------ #
     @property
     def prompt_budget_tokens(self) -> int:
         """Tokens available for snippets + graph paths + the user question."""
