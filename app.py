@@ -15,9 +15,7 @@ import streamlit as st
 from config import get_settings
 from core.models import HealthResponse, IndexStatus, QueryResponse
 
-# --------------------------------------------------------------------------- #
 # Small helpers
-# --------------------------------------------------------------------------- #
 
 
 def esc(value: Any) -> str:
@@ -67,9 +65,7 @@ def emphasize_citations(answer: str) -> str:
     return "".join(parts)
 
 
-# --------------------------------------------------------------------------- #
 # API client (talks to main.py)
-# --------------------------------------------------------------------------- #
 
 
 class BackendDown(Exception):
@@ -82,7 +78,8 @@ class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str, hint: Optional[str] = None, headers: Optional[dict[str, str]] = None) -> None:
         super().__init__(message)
         self.status, self.code, self.message, self.hint = status, code, message, hint
-        self.headers = headers or {}
+        # HTTP header names are case-insensitive (servers send them lower-case): normalise once.
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
 
 
 @dataclass
@@ -193,9 +190,7 @@ class ApiClient:
                 raise BackendDown("The connection to the API was lost while streaming the answer") from exc
 
 
-# --------------------------------------------------------------------------- #
 # Styling and HTML builders (pure functions; all dynamic text is escaped)
-# --------------------------------------------------------------------------- #
 
 CSS = """<style>
 .rga-hero{padding:22px 26px;border-radius:18px;margin:0 0 14px 0;border:1px solid rgba(124,92,255,.35);background:rgba(124,92,255,.12);background:linear-gradient(120deg,rgba(124,92,255,.20),rgba(0,212,255,.12))}
@@ -351,6 +346,11 @@ def citation_card_html(index: int, file_path: str, start: int, end: int, node_id
     )
 
 
+def _is_file(node_id: str) -> bool:
+    """True for repository file ids (``pkg/a.py``, ``app.py``) as opposed to dotted symbol ids."""
+    return "/" in node_id or PurePosixPath(node_id).suffix in _LANG_BY_EXT
+
+
 def _node_class(node_id: str) -> str:
     if node_id.startswith("external::"):
         return "ext"
@@ -365,7 +365,7 @@ def display_name(node_id: str, limit: int = 34) -> str:
         text = "ext · " + node_id[len("external::"):]
     elif node_id.startswith("unresolved::"):
         text = "? " + node_id[len("unresolved::"):]
-    elif "/" in node_id or PurePosixPath(node_id).suffix in _LANG_BY_EXT:
+    elif _is_file(node_id):
         text = PurePosixPath(node_id).name
     else:
         text = ".".join(node_id.split(".")[-2:])
@@ -425,11 +425,9 @@ def timings_bar_html(timings: dict[str, float]) -> str:
     return f'<div class="rga-bar">{bar}</div><div class="rga-legend">{legend}</div>'
 
 
-# --------------------------------------------------------------------------- #
 # Call-graph diagram (inline SVG; no external libraries, works offline)
-# --------------------------------------------------------------------------- #
 
-_NODE_W, _NODE_H, _COL_GAP, _ROW_GAP, _PAD, _LEGEND_H = 236, 34, 84, 14, 18, 44
+_NODE_W, _NODE_H, _COL_GAP, _ROW_GAP, _PAD, _LEGEND_H, _TOP = 236, 34, 84, 14, 18, 44, 30
 _MAX_DRAWN_NODES = 28
 
 
@@ -518,10 +516,12 @@ def build_graph_svg(paths: list[dict[str, Any]], retrieved: dict[str, str]) -> t
     ncols, nrows = max(columns) + 1, max(len(c) for c in columns.values())
     width = _PAD * 2 + ncols * _NODE_W + (ncols - 1) * _COL_GAP
     body_h = nrows * _NODE_H + (nrows - 1) * _ROW_GAP
-    height = _PAD * 2 + body_h + _LEGEND_H
+    arc_drops = [30 + 6 * abs(layer[e.target] - layer[e.source]) for e in edges if layer[e.target] <= layer[e.source] and e.source != e.target]
+    arc_room = (max(arc_drops) + 16) if arc_drops else 0  # back edges bow below the nodes: keep them off the legend
+    height = _TOP + _PAD + body_h + arc_room + _LEGEND_H
     coords: dict[str, tuple[float, float]] = {}
     for index, col in columns.items():
-        top = _PAD + (body_h - (len(col) * _NODE_H + (len(col) - 1) * _ROW_GAP)) / 2
+        top = _TOP + (body_h - (len(col) * _NODE_H + (len(col) - 1) * _ROW_GAP)) / 2
         for row, n in enumerate(col):
             coords[n] = (_PAD + index * (_NODE_W + _COL_GAP), top + row * (_NODE_H + _ROW_GAP))
 
@@ -542,7 +542,10 @@ def build_graph_svg(paths: list[dict[str, Any]], retrieved: dict[str, str]) -> t
             sx, sy, tx, ty = x1 + _NODE_W, y1 + _NODE_H / 2, x2, y2 + _NODE_H / 2
             dx = max(36.0, (tx - sx) / 2)
             d = f"M{sx:.1f},{sy:.1f} C{sx + dx:.1f},{sy:.1f} {tx - dx:.1f},{ty:.1f} {tx:.1f},{ty:.1f}"
-        else:  # back edge, same-column edge or self loop: arc below the nodes
+        elif e.source == e.target:  # self call (recursion): small loop above the node's right end
+            sx, sy, tx, ty = x1 + _NODE_W - 46, y1, x1 + _NODE_W - 16, y1
+            d = f"M{sx:.1f},{sy:.1f} C{sx:.1f},{sy - 26:.1f} {tx:.1f},{ty - 26:.1f} {tx:.1f},{ty:.1f}"
+        else:  # back edge or same-column edge: arc below the nodes
             sx, sy, tx, ty = x1 + _NODE_W / 2, y1 + _NODE_H, x2 + _NODE_W / 2, y2 + _NODE_H
             drop = 30 + 6 * abs(layer[e.target] - layer[e.source])
             d = f"M{sx:.1f},{sy:.1f} C{sx + 40:.1f},{sy + drop:.1f} {tx - 40:.1f},{ty + drop:.1f} {tx:.1f},{ty:.1f}"
@@ -557,7 +560,7 @@ def build_graph_svg(paths: list[dict[str, Any]], retrieved: dict[str, str]) -> t
             fill, stroke, text, extra = "#6b5b95", "#5a4b82", "#ffffff", ""
         elif n in retrieved:
             fill, stroke, text, extra = "url(#gAcc)", "#5b43d6", "#ffffff", ""
-        elif "/" in n:
+        elif _is_file(n):
             fill, stroke, text, extra = "#2f7f79", "#26665f", "#ffffff", ""
         else:
             fill, stroke, text, extra = "#3b4a63", "#2e3b50", "#ffffff", ""
@@ -599,9 +602,7 @@ def export_markdown(history: list[dict[str, Any]], repo: str = "") -> str:
     return "\n".join(lines)
 
 
-# --------------------------------------------------------------------------- #
 # Streamlit page
-# --------------------------------------------------------------------------- #
 
 SUGGESTIONS = [
     "How is this repository organized?",
@@ -612,12 +613,17 @@ SUGGESTIONS = [
 
 
 def _client() -> "ApiClient":
+    """A fresh API client for this script run.
+
+    Streamlit re-executes this file on every rerun, so classes defined here
+    (``ApiClient``, ``BackendDown``, ...) are *new objects each run*. A client
+    cached in ``st.session_state`` would raise the previous run's
+    ``BackendDown``, which this run's ``except BackendDown`` would not catch.
+    Only plain data (dicts, strings, numbers) may live in ``session_state``.
+    """
     cfg = get_settings()
     url = st.session_state.get("api_url") or cfg.api_base_url
-    key = f"_client::{url}"
-    if key not in st.session_state:
-        st.session_state[key] = ApiClient(url, stream_read_timeout_s=max(30.0, cfg.sse_keepalive_s * 4))
-    return st.session_state[key]  # type: ignore[no-any-return]
+    return ApiClient(url, stream_read_timeout_s=max(30.0, cfg.sse_keepalive_s * 4))
 
 
 def _show_api_error(error: ApiError) -> None:
@@ -687,8 +693,8 @@ def render_sidebar(client: "ApiClient", backend_up: bool, info: dict[str, Any], 
                 st.session_state.job_result = None
                 st.rerun()
             except ApiError as exc:
-                if exc.code == "index_running" and exc.headers.get("X-Active-Job-Id"):
-                    st.session_state.job_id = exc.headers["X-Active-Job-Id"]
+                if exc.code == "index_running" and exc.headers.get("x-active-job-id"):
+                    st.session_state.job_id = exc.headers["x-active-job-id"]
                     st.rerun()
                 _show_api_error(exc)
             except BackendDown:

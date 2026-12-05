@@ -1,0 +1,11 @@
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+runOnSave = false
+maxUploadSize = 1
+
+[theme]
+primaryColor = "#7c5cff"
+font = "sans serif"
